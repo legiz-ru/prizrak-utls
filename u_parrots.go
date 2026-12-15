@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/big"
 	"math/rand"
 	"sort"
@@ -964,6 +963,19 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
 				&UtlsGREASEExtension{},
 			}),
 		}, nil
+	case HelloEdge_157:
+		spec, err := utlsIdToSpec(HelloChrome_155)
+		if err != nil {
+			return spec, err
+		}
+		extensions := spec.Extensions[:0]
+		for _, extension := range spec.Extensions {
+			if _, ok := extension.(*TrustAnchorsExtension); !ok {
+				extensions = append(extensions, extension)
+			}
+		}
+		spec.Extensions = extensions
+		return spec, nil
 	case HelloChrome_155:
 		return ClientHelloSpec{
 			CipherSuites: []uint16{
@@ -3157,35 +3169,35 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
 //
 // This feature was first introduced by Chrome 106.
 func ShuffleChromeTLSExtensions(exts []TLSExtension) []TLSExtension {
-	// unshufCheck checks if the exts[idx] is a GREASE/padding/pre_shared_key extension,
-	// and returns true on success. For these extensions are considered positionally invariant.
-	var skipShuf = func(idx int, exts []TLSExtension) bool {
-		switch exts[idx].(type) {
+	// GREASE, padding and pre_shared_key keep their places; the rest are
+	// permuted uniformly among themselves, as BoringSSL does. Skipping the
+	// swaps that touch a fixed extension instead left each extension in its
+	// source slot in about 11% of hellos (SNI first in 11% of Chrome hellos
+	// against the uniform 5.9%).
+	var movable []int
+	for i, ext := range exts {
+		switch ext.(type) {
 		case *UtlsGREASEExtension, *UtlsPaddingExtension, PreSharedKeyExtension:
-			return true
 		default:
-			return false
+			movable = append(movable, i)
 		}
 	}
+	swap := func(i, j int) {
+		exts[movable[i]], exts[movable[j]] = exts[movable[j]], exts[movable[i]]
+	}
 
-	// Shuffle other extensions
-	randInt64, err := crand.Int(crand.Reader, big.NewInt(math.MaxInt64))
-	if err != nil {
-		// warning: random could be deterministic
-		rand.Shuffle(len(exts), func(i, j int) {
-			if skipShuf(i, exts) || skipShuf(j, exts) {
-				return // do not shuffle some of the extensions
-			}
-			exts[i], exts[j] = exts[j], exts[i]
-		})
-		fmt.Println("Warning: failed to use a cryptographically secure random number generator. The shuffle can be deterministic.")
-	} else {
-		rand.New(rand.NewSource(randInt64.Int64())).Shuffle(len(exts), func(i, j int) {
-			if skipShuf(i, exts) || skipShuf(j, exts) {
-				return // do not shuffle some of the extensions
-			}
-			exts[i], exts[j] = exts[j], exts[i]
-		})
+	// Fisher-Yates with every swap index drawn from crypto/rand, as
+	// BoringSSL draws an independent value for each swap. One seed for a
+	// math/rand source would reach at most 2^31-1 of the orders.
+	for i := len(movable) - 1; i > 0; i-- {
+		j, err := crand.Int(crand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			// warning: random could be deterministic
+			rand.Shuffle(i+1, swap)
+			fmt.Println("Warning: failed to use a cryptographically secure random number generator. The shuffle can be deterministic.")
+			break
+		}
+		swap(i, int(j.Int64()))
 	}
 
 	return exts
